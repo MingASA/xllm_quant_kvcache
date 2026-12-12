@@ -54,19 +54,19 @@ class FlashInferFp8KVBackend(FlashInferBackend):
             raise ValueError("Native FP8 KV requires fp8_e4m3")
         if device.type != "cuda" or torch.cuda.get_device_capability(device) != (9, 0):
             raise ValueError("This native compressed KV implementation targets SM90")
-        if dtype not in (torch.bfloat16, torch.float16) or head_dim not in (128, 256):
-            raise ValueError("Native SM90 KV requires BF16/FP16 activations and head_dim 128/256")
-        if num_kv_heads <= 0 or num_heads % num_kv_heads or num_heads // num_kv_heads < 4:
-            raise ValueError("Native KV currently requires a tensor-core decode GQA group of at least 4")
+        if dtype not in (torch.bfloat16, torch.float16) or head_dim not in (64, 128, 256):
+            raise ValueError("Native SM90 KV requires BF16/FP16 activations and head_dim 64/128/256")
+        if num_heads <= 0 or num_kv_heads <= 0 or num_heads % num_kv_heads:
+            raise ValueError("Native FP8 MHA/GQA requires a positive integral query to KV head ratio")
         if not causal:
             raise ValueError("Native FP8 KV requires causal attention")
-        if sliding_window > 0:
-            raise ValueError("Native FP8 XQA requires full attention without a sliding window")
         for op in (WRITE_FP8_KV_OPERATION, QUANTIZE_QUERY_FP8_OPERATION, CONVERT_XQA_PAGES_OPERATION):
             if op.prepared is None:
                 raise RuntimeError(
                     f"Native FP8 KV requires {op.contract.operation} to be prepared at startup with Triton"
                 )
+        # Both FlashInfer APIs count keys to the left, excluding the current token.
+        self._window_left = sliding_window - 1 if sliding_window > 0 else -1
         self._max_context_tokens = max_context_tokens
         self._graph_xqa_plans: dict[int, XQADecodePlan] = {}
         self._eager_xqa_plan: XQADecodePlan | None = None
@@ -138,7 +138,7 @@ class FlashInferFp8KVBackend(FlashInferBackend):
                 self.page_size,
                 causal=True,
                 sm_scale=self.scale,
-                window_left=-1,
+                window_left=self._window_left,
                 q_data_type=torch.float8_e4m3fn,
                 kv_data_type=torch.float8_e4m3fn,
                 o_data_type=self.dtype,
@@ -149,7 +149,13 @@ class FlashInferFp8KVBackend(FlashInferBackend):
         batch_size = metadata.paged_kv_last_page_len.numel()
         plan = self._graph_xqa_plans.get(batch_size) if graph_mode else self._eager_xqa_plan
         if plan is None or plan.batch_size != batch_size:
-            plan = XQADecodePlan(batch_size, self.page_size, self._max_context_tokens, self._decode_workspace.device)
+            plan = XQADecodePlan(
+                batch_size,
+                self.page_size,
+                self._max_context_tokens,
+                self._decode_workspace.device,
+                window_left=self._window_left,
+            )
             if graph_mode:
                 self._graph_xqa_plans[batch_size] = plan
             else:

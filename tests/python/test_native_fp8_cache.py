@@ -190,10 +190,10 @@ def test_backend_rejects_other_formats(backend_type: type[FlashInferFp8KVBackend
     ("capability", "heads", "kv_heads", "dim", "window", "causal", "error"),
     [
         ((8, 6), 24, 4, 256, 0, True, "SM90"),
-        ((9, 0), 24, 4, 64, 0, True, "head_dim"),
-        ((9, 0), 8, 4, 256, 0, True, "GQA"),
+        ((9, 0), 24, 4, 96, 0, True, "head_dim"),
+        ((9, 0), 0, 4, 256, 0, True, "GQA"),
         ((9, 0), 17, 4, 256, 0, True, "GQA"),
-        ((9, 0), 24, 4, 256, 128, True, "full attention"),
+        ((9, 0), 24, 0, 256, 0, True, "GQA"),
         ((9, 0), 24, 4, 256, 0, False, "causal attention"),
     ],
 )
@@ -386,3 +386,81 @@ def test_native_attention_matches_dense_reference(
     relative_l2 = (actual - expected).norm(dim=-1) / expected.norm(dim=-1)
     assert relative_l2.max().item() < fp8.eps / 2
     torch.testing.assert_close(actual, torch.stack(rounded_reference), atol=0.005, rtol=0.005)
+
+
+@pytest.mark.skipif(not _SM90, reason="requires SM90")
+@pytest.mark.parametrize(
+    ("dim", "group", "window", "page"),
+    [(128, 1, 0, 16), (128, 2, 37, 32), (128, 3, 0, 64), (64, 4, 0, 64), (256, 8, 1, 128)],
+)
+def test_fp8_head_groups_and_windows(
+    backend_type: type[FlashInferFp8KVBackend], dim: int, group: int, window: int, page: int
+) -> None:
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    heads, kv_heads = 2 * group, 2
+    length = 131
+    backend = backend_type(
+        heads,
+        kv_heads,
+        dim,
+        dim**-0.5,
+        window,
+        device,
+        dtype,
+        "fp8_e4m3",
+        fixed_scales=(0.25, 0.5),
+        max_context_tokens=length,
+    )
+    blocks = (length + page - 1) // page
+    pages = torch.arange(blocks, 0, -1, dtype=torch.int32, device=device)
+    offsets = torch.arange(length, device=device)
+    slots = pages[offsets // page] * page + offsets % page
+    caches = [
+        torch.zeros((blocks + 1, page, kv_heads, dim), dtype=torch.float8_e4m3fn, device=device) for _ in range(2)
+    ]
+    backend.bind_kv_caches([LayerCache(*caches)])
+    rng = torch.Generator(device=device).manual_seed(512)
+
+    def samples(n: int) -> torch.Tensor:
+        return torch.randint(-4, 5, (length, n, dim), generator=rng, device=device).to(dtype) / 4
+
+    q, k, v = samples(heads), samples(kv_heads), samples(kv_heads)
+    layer = SimpleNamespace(layer_id=0)
+    # Reuse non-monotone pages across prefill, chunked prefill and captured decode.
+    for start, end in ((0, 127), (127, 130), (130, length)):
+        count = (end + page - 1) // page
+        metadata = SimpleNamespace(
+            is_prefill=start == 0,
+            is_chunked_prefill=start > 0 and end - start > 1,
+            qo_indptr=torch.tensor([0, end - start], device=device, dtype=torch.int32),
+            kv_seq_lens_host=torch.tensor([end], dtype=torch.int32),
+            paged_kv_indptr=torch.tensor([0, count], device=device, dtype=torch.int32),
+            paged_kv_last_page_len=torch.tensor([(end - 1) % page + 1], device=device, dtype=torch.int32),
+            paged_kv_indices=pages[:count],
+            slot_mapping=slots[start:end],
+        )
+        decode = end - start == 1
+        backend.prepare(metadata, graph_mode=decode)
+        inputs = q[start:end], k[start:end], v[start:end], layer
+        output = backend.execute(*inputs)
+        if decode:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                output = backend.execute(*inputs)
+            q[start:end].neg_()
+            v[start:end].neg_()
+            graph.replay()
+
+        distance = offsets[start:end, None] - offsets[None, :end]
+        mask = distance >= 0
+        if window:
+            mask &= distance < window
+        expected = torch.nn.functional.scaled_dot_product_attention(
+            q[start:end].float().transpose(0, 1),
+            k[:end].float().repeat_interleave(group, dim=1).transpose(0, 1),
+            v[:end].float().repeat_interleave(group, dim=1).transpose(0, 1),
+            attn_mask=mask,
+        ).transpose(0, 1)
+        actual = output.float().view_as(expected)
+        assert (actual - expected).norm() / expected.norm() < 0.05

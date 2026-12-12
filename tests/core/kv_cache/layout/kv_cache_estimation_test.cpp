@@ -144,9 +144,37 @@ TEST(ModelCacheLayoutTest, StorageRetainsNativeFp8Restrictions) {
   EXPECT_DEATH(ModelCacheLayout::for_storage(args, options),
                "local attention pages");
   options.kv_split_size = 1;
-  args.enable_mla(true);
+  args.head_dim(96);
+  EXPECT_DEATH(ModelCacheLayout::for_storage(args, options),
+               "head_dim 64, 128 or 256");
+  args.head_dim(64).kv_cache_storage_head_dim(128);
+  EXPECT_DEATH(ModelCacheLayout::for_storage(args, options),
+               "padded head dimensions");
+  args.kv_cache_storage_head_dim(0).enable_mla(true);
   EXPECT_DEATH(ModelCacheLayout::for_storage(args, options),
                "standard full attention");
+}
+
+TEST(KVCacheEstimationTest, NativeFp8PreservesUnpadded64WideHeads) {
+  ModelArgs args = make_standard_args();
+  args.head_dim(64).n_heads(16);
+  KVCacheEstimateOptions options = make_estimate_options();
+  options.world_size = 2;
+  options.kv_cache_dtype = "fp8_e4m3";
+  const KVCacheCapacity capacity = estimate_kv_cache_capacity(args, options);
+
+  // Two local KV heads across four layers require 16 KiB per 16-token block.
+  EXPECT_EQ(capacity.slot_size(), 256);
+  EXPECT_EQ(capacity.scale_slot_size(), 0);
+  EXPECT_EQ(capacity.n_blocks(), 64);
+  const auto& layout = *capacity.model_layout();
+  const std::vector<int64_t> block_shape{16, 2, 64};
+  EXPECT_EQ(layout.key_block_shape(), block_shape);
+  ASSERT_TRUE(layout.value_block_shape().has_value());
+  EXPECT_EQ(*layout.value_block_shape(), block_shape);
+
+  options.kv_cache_dtype = "auto";
+  EXPECT_EQ(estimate_kv_cache_capacity(args, options).n_blocks(), 32);
 }
 #endif
 
