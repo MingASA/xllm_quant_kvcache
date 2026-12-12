@@ -386,3 +386,21 @@ def test_native_attention_matches_dense_reference(
     relative_l2 = (actual - expected).norm(dim=-1) / expected.norm(dim=-1)
     assert relative_l2.max().item() < fp8.eps / 2
     torch.testing.assert_close(actual, torch.stack(rounded_reference), atol=0.005, rtol=0.005)
+
+
+@pytest.mark.skipif(not _SM90, reason="requires SM90")
+def test_fp8_paged_and_decode_workspaces(backend_type: type[FlashInferFp8KVBackend]) -> None:
+    from xllm.python.attention.flashinfer import FlashInferBackend
+
+    device = torch.device("cuda")
+    args = (8, 1, 128, 128**-0.5, 0, device, torch.bfloat16)
+    before = torch.cuda.memory_allocated(device)
+    dense = FlashInferBackend(*args)
+    after_dense = torch.cuda.memory_allocated(device)
+    native = backend_type(*args, "fp8_e4m3")
+    after_native = torch.cuda.memory_allocated(device)
+    # Native prefill always uses paged storage, so the entire ragged
+    # workspace and its plan buffers must be absent.
+    assert after_native - after_dense <= after_dense - before - dense._paged_workspace.nbytes
+    assert native._paged_workspace.data_ptr() != native._decode_workspace.data_ptr()
+    assert not native._decode_workspace[: 8 * 1024**2].any()
