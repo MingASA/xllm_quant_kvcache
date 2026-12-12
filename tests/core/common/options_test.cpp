@@ -273,10 +273,24 @@ TEST(OptionsTest, ValidatesNativeFP8BeforeEngineCreation) {
         options.validate(kModelType);
       },
       "VMM");
-  EXPECT_DEATH(options.speculative_algorithm("Suffix")
-                   .num_speculative_tokens(/*value=*/1)
-                   .validate(kModelType),
-               "ordinary autoregressive decoding");
+  Options verify = options;
+  verify.speculative_algorithm("Suffix").num_speculative_tokens(/*value=*/3);
+  verify.validate();
+  verify.validate(/*model_type=*/"qwen3");
+  verify.enable_graph(/*value=*/true).validate(/*model_type=*/"qwen3");
+  EXPECT_DEATH(verify.validate(kModelType), "Qwen3 Suffix");
+  EXPECT_DEATH(verify.dp_size(/*value=*/2).validate(/*model_type=*/"qwen3"),
+               "dp_size=1");
+  EXPECT_DEATH(
+      verify.host_blocks_factor(/*value=*/2.0).validate(/*model_type=*/"qwen3"),
+      "no host offload");
+  for (const char* algorithm : {"MTP", "Eagle3", "DFlash2"}) {
+    SCOPED_TRACE(algorithm);
+    EXPECT_DEATH(verify.speculative_algorithm(algorithm)
+                     .draft_model_path(/*value=*/"draft")
+                     .validate(/*model_type=*/"qwen3"),
+                 "Qwen3 Suffix");
+  }
   EXPECT_DEATH(options.cp_size(/*value=*/2).validate(kModelType),
                "local attention pages");
   EXPECT_DEATH(options.host_blocks_factor(/*value=*/2.0).validate(kModelType),

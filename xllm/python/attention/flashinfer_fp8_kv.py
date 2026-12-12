@@ -142,6 +142,10 @@ class FlashInferFp8KVBackend(FlashInferBackend):
                 q_data_type=torch.float8_e4m3fn,
                 kv_data_type=torch.float8_e4m3fn,
                 o_data_type=self.dtype,
+                # Padded verification requests own no pages. Inferring their
+                # length from last_page=1 would read a stale page index.
+                seq_lens=metadata.kv_seq_lens_host if graph_mode else None,
+                max_token_per_sequence=metadata.max_query_len if graph_mode else None,
             )
             self._active_paged_wrapper = wrapper
             return
