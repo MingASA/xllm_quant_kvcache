@@ -17,6 +17,12 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#if defined(XLLM_SPAWN_WORKER)
+#include <unistd.h>
+
+#include <array>
+#endif
+
 #include <limits>
 
 namespace xllm::spawn_worker_protocol {
@@ -29,6 +35,28 @@ TEST(SpawnWorkerProtocolTest, RejectsMalformedIntegers) {
     EXPECT_FALSE(parse_int32(text)) << text;
   }
 }
+
+#if defined(XLLM_SPAWN_WORKER)
+TEST(SpawnWorkerProtocolTest, ChecksFp8PageSizeBeforeWorkerStartup) {
+  // Let the real worker parse a valid indexer format and an invalid FP8
+  // page size. Validation must happen before topology or device setup.
+  char executable[] = XLLM_SPAWN_WORKER;
+  char zero[] = "0";
+  char block_size[] = "8";
+  char worker_type[] = "LLM";
+  char indexer_dtype[] = "auto";
+  char cache_dtype[] = "fp8_e4m3";
+  std::array<char*, kArgumentCount + 1> args;
+  args.fill(zero);
+  args[0] = executable;
+  args[6] = block_size;
+  args[12] = worker_type;
+  args[kIndexerCacheDtypeArgumentIndex] = indexer_dtype;
+  args[kKvCacheDtypeArgumentIndex] = cache_dtype;
+  args.back() = nullptr;
+  EXPECT_DEATH(execv(executable, args.data()), "FP8 XQA requires block_size");
+}
+#endif
 
 }  // namespace
 }  // namespace xllm::spawn_worker_protocol
