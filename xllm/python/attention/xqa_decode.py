@@ -27,7 +27,9 @@ _XQA_PAGE_SIZES = (16, 32, 64, 128)
 class XQADecodePlan:
     """One prepared bucket; no BF16 KV copy, host sync, or planner inside replay."""
 
-    def __init__(self, batch_size: int, page_size: int, maximum: int, device: torch.device) -> None:
+    def __init__(
+        self, batch_size: int, page_size: int, maximum: int, device: torch.device, *, window_left: int = -1
+    ) -> None:
         if batch_size <= 0:
             raise ValueError("XQA requires a positive batch size")
         if page_size not in _XQA_PAGE_SIZES or maximum <= 0:
@@ -36,6 +38,7 @@ class XQADecodePlan:
             raise ValueError("This explicit production XQA profile is validated only for SM90")
         self._page_size, self._maximum = page_size, maximum
         self._batch_size = batch_size
+        self._window_left = window_left
         self._table = torch.empty(
             (batch_size, (maximum + page_size - 1) // page_size), dtype=torch.int32, device=device
         )
@@ -104,5 +107,6 @@ class XQADecodePlan:
             bmm1_scale=softmax_scale * key_scale,
             bmm2_scale=value_scale,
             kv_layout="NHD",
+            window_left=self._window_left,
             enable_pdl=True,
         )

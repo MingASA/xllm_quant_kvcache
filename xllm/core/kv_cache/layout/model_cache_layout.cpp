@@ -401,7 +401,9 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
           options.dtype == torch::kFloat16);
     CHECK(!args.enable_mla() && args.index_n_heads() == 0)
         << "Native CUDA KV formats require standard full attention.";
-    CHECK(args.head_dim() == 128 || args.head_dim() == 256);
+    CHECK(args.head_dim() == 64 || args.head_dim() == 128 ||
+          args.head_dim() == 256)
+        << "Native CUDA FP8 KV requires head_dim 64, 128 or 256.";
     CHECK_EQ(get_kv_cache_storage_head_dim(args), args.head_dim())
         << "Native quantized KV does not support padded head dimensions.";
 #endif
