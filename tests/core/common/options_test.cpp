@@ -279,8 +279,7 @@ TEST(OptionsTest, ValidatesNativeFP8BeforeEngineCreation) {
                "ordinary autoregressive decoding");
   EXPECT_DEATH(options.cp_size(/*value=*/2).validate(kModelType),
                "local attention pages");
-  EXPECT_DEATH(options.host_blocks_factor(/*value=*/2.0).validate(kModelType),
-               "host offload");
+  options.host_blocks_factor(/*value=*/2.0).validate(kModelType);
   EXPECT_DEATH(
       options.enable_kvcache_store(/*value=*/true).validate(kModelType),
       "external stores");

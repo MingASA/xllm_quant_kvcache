@@ -337,7 +337,8 @@ bool LLMEngine::allocate_kv_cache(
   HostCacheValidationOptions host_cache_validation_options{
       .host_blocks_factor = host_blocks_factor,
       .device_block_count = kv_cache_cap.n_blocks(),
-      .supports_host_kv_offload = Platform::supports_host_kv_offload(),
+      .supports_host_kv_offload =
+          Platform::supports_host_kv_offload(options_.kv_cache_dtype()),
       .enable_prefix_cache = options_.enable_prefix_cache(),
       .enable_disagg_pd = options_.enable_disagg_pd(),
       .enable_kvcache_store = options_.enable_kvcache_store(),

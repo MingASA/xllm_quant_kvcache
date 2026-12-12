@@ -20,10 +20,12 @@ limitations under the License.
 #include <algorithm>
 #include <exception>
 #include <memory>
+#include <span>
 #include <utility>
 #include <vector>
 
 #include "core/kv_cache/transfer/host_transfer/transfer_utils.h"
+#include "core/platform/platform.h"
 #include "platform/batch_memcpy.h"
 #include "platform/device.h"
 #include "platform/layer_synchronizer.h"
@@ -142,6 +144,10 @@ class BasicHostKVTransfer::Impl final {
 
   uint32_t layers_per_event() const { return layers_per_event_; }
 
+  StreamEventPtr record_producer_ready() const {
+    return compute_stream_.record_event();
+  }
+
   bool load(const HostKVRequest& request, const HostKVLoadHandle& handle) {
     CopyStreamLease stream(&streams_);
     if (!stream.get()->wait_event(handle.producer_ready)) {
@@ -154,6 +160,9 @@ class BasicHostKVTransfer::Impl final {
       if (!plan.src_tensors.empty()) {
         if (!batch_memcpy_->submit_h2d(
                 plan.src_tensors, plan.dst_tensors, stream.get())) {
+          if (stream_has_work) {
+            stream.drain_or_die("target cache copy submission failed");
+          }
           return false;
         }
         stream_has_work = true;
@@ -193,9 +202,15 @@ class BasicHostKVTransfer::Impl final {
   bool offload(const HostKVRequest& request) {
     CopyStreamLease stream(&streams_);
     stream.get()->wait_stream(compute_stream_);
+    // D2H publishes a complete prefix. CUDA batches descriptors internally,
+    // so only H2D needs to split submissions at layer-ready boundaries.
+    const LayerRange all_layers{0, layout_.num_layers()};
+    const std::span<const LayerRange> offload_ranges =
+        Platform::is_cuda() ? std::span(&all_layers, 1) : std::span(ranges_);
     const auto offload_mappings =
-        [this, &stream](const std::vector<HostKVMapping>& mappings) {
-          for (const LayerRange& range : ranges_) {
+        [this, &stream, offload_ranges](
+            const std::vector<HostKVMapping>& mappings) {
+          for (const LayerRange& range : offload_ranges) {
             CopyPlan plan =
                 build_plan(layout_, mappings, range, /*is_load=*/false);
             if (!plan.src_tensors.empty() &&
@@ -248,6 +263,18 @@ BasicHostKVTransfer::BasicHostKVTransfer(
                                    std::move(batch_memcpy))) {}
 
 BasicHostKVTransfer::~BasicHostKVTransfer() { drain(); }
+
+HostKVLoadHandle BasicHostKVTransfer::prepare_load(
+    const HostKVRequest& request) {
+  HostKVLoadHandle handle = HostKVTransfer::prepare_load(request);
+  if constexpr (Platform::is_cuda()) {
+    // Snapshot preceding reads of reused destinations before the consumer
+    // can install a wait on this load.
+    handle.producer_ready = impl_->record_producer_ready();
+    CHECK(handle.producer_ready) << "Cannot order CUDA Host KV restore.";
+  }
+  return handle;
+}
 
 void BasicHostKVTransfer::drain() { impl_->drain(); }
 

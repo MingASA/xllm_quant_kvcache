@@ -1,5 +1,17 @@
 include(cc_test)
 
+if(USE_CUDA)
+  cc_test(
+    NAME
+      cuda_fp8_transfer_test
+    SRCS
+      host_transfer/cuda_fp8_transfer_test.cpp
+    DEPS
+      :kv_transfer
+      GTest::gtest_main
+  )
+endif()
+
 cc_test(
   NAME
     host_kv_transfer_test

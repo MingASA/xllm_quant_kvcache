@@ -1,5 +1,19 @@
 include(cc_test)
 
+if(USE_CUDA)
+  cc_test(
+    NAME
+      host_cache_layout_test
+    CPU_ONLY
+    SRCS
+      host_cache_layout_test.cpp
+    DEPS
+      :kv_cache
+      :platform
+      GTest::gtest_main
+  )
+endif()
+
 cc_test(
   NAME
     cache_layout_builder_test

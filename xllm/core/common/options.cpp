@@ -124,8 +124,6 @@ void Options::validate(std::string_view model_type) const {
     CHECK_EQ(num_speculative_tokens(), 0)
         << "Native FP8 KV requires ordinary autoregressive decoding.";
     CHECK_EQ(cp_size(), 1) << "Native FP8 KV requires local attention pages.";
-    CHECK_LE(host_blocks_factor(), 1.0)
-        << "Native FP8 KV host offload is not qualified.";
     CHECK(!enable_kvcache_store())
         << "Native FP8 KV external stores are not qualified.";
     CHECK(!enable_disagg_pd())

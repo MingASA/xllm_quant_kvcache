@@ -36,6 +36,7 @@ class BasicHostKVTransfer final : public HostKVTransfer {
                       std::unique_ptr<BatchMemcpy> batch_memcpy = nullptr);
   ~BasicHostKVTransfer() override;
 
+  HostKVLoadHandle prepare_load(const HostKVRequest& request) override;
   void drain() override;
   uint32_t layers_per_event() const override;
 

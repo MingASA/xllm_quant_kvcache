@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace xllm {
 
@@ -76,8 +77,9 @@ class Platform final {
 
   // Host KV offload requires a batch memcpy provider with stream
   // synchronization support.
-  static constexpr bool supports_host_kv_offload() {
-    return is_npu() || is_mlu();
+  static constexpr bool supports_host_kv_offload(
+      std::string_view kv_cache_dtype) {
+    return is_npu() || is_mlu() || (is_cuda() && kv_cache_dtype == "fp8_e4m3");
   }
 
   static constexpr bool supports_compact_host_kv_transfer() { return is_mlu(); }

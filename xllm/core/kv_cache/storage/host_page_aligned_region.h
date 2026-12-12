@@ -49,8 +49,8 @@ class HostPageAlignedRegion final {
 #endif
 };
 
-// Allocate a page-aligned, mlock'd (and NPU-registered) host tensor over a
-// HostPageAlignedRegion. The region owns the memory; the tensor is a view.
+// The region owns page-locked host memory registered for the active platform.
+// The tensor is a view and must not outlive the region.
 void create_host_page_aligned_tensor(const std::vector<int64_t>& dims,
                                      torch::ScalarType dtype,
                                      torch::Tensor* tensor,

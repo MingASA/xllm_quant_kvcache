@@ -27,6 +27,8 @@ limitations under the License.
 #include "core/kv_cache/storage/tensor_byte_size.h"
 #if defined(USE_MLU)
 #include "core/platform/mlu/mlu_host_memory.h"
+#elif defined(USE_CUDA)
+#include <cuda_runtime_api.h>
 #endif
 #if defined(USE_NPU)
 #include "acl/acl_rt.h"
@@ -52,7 +54,11 @@ void release_host_region(void*& base_ptr, size_t& total_bytes) {
 #if defined(USE_NPU)
   aclrtHostUnregister(base_ptr);
 #endif
+#if defined(USE_CUDA)
+  CHECK_EQ(cudaHostUnregister(base_ptr), cudaSuccess);
+#else
   munlock(base_ptr, total_bytes);
+#endif
   munmap(base_ptr, total_bytes);
   base_ptr = nullptr;
   total_bytes = 0;
@@ -88,6 +94,16 @@ HostPageAlignedRegion::HostPageAlignedRegion(size_t bytes) {
                   0);
   CHECK(base_ptr != MAP_FAILED)
       << "Failed to mmap host memory, size=" << total_bytes;
+#if defined(USE_CUDA)
+  // mlock alone does not register the mapping for asynchronous CUDA DMA.
+  const cudaError_t status =
+      cudaHostRegister(base_ptr, total_bytes, cudaHostRegisterDefault);
+  if (status != cudaSuccess) {
+    munmap(base_ptr, total_bytes);
+    LOG(FATAL) << "Cannot pin " << total_bytes
+               << " Host KV bytes: " << cudaGetErrorString(status);
+  }
+#else
   if (mlock(base_ptr, total_bytes) != 0) {
     const int32_t err = errno;
     munmap(base_ptr, total_bytes);
@@ -108,6 +124,7 @@ HostPageAlignedRegion::HostPageAlignedRegion(size_t bytes) {
     total_bytes = 0;
   }
   CHECK_EQ(ret, ACL_SUCCESS) << "aclrtHostRegister fail: " << ret;
+#endif
 #endif
 #endif
 }
@@ -159,7 +176,10 @@ void create_host_page_aligned_tensor(const std::vector<int64_t>& dims,
       << "host cache tensor bytes must be positive.";
 
   *region = HostPageAlignedRegion(tensor_bytes);
+#if !defined(USE_CUDA)
+  // CUDA registers a fresh zero-filled anonymous mapping in place.
   std::memset(region->base_ptr, 0, region->total_bytes);
+#endif
   *tensor = torch::from_blob(
       region->base_ptr,
       dims,
