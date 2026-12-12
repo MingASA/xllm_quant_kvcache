@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING
 import flashinfer
 import torch
 from xllm_kernel.ops.kv_cache import CONVERT_XQA_PAGES_OPERATION, WRITE_FP8_KV_OPERATION, write_fp8_kv
-from xllm_kernel.ops.quantization import QUANTIZE_QUERY_FP8_OPERATION, quantize_query_fp8
 
 from scripts.logger import logger
 from xllm.python.attention.backend import AttentionMetadata, LayerCache
@@ -62,7 +61,7 @@ class FlashInferFp8KVBackend(FlashInferBackend):
             raise ValueError("Native FP8 KV requires causal attention")
         if sliding_window > 0:
             raise ValueError("Native FP8 XQA requires full attention without a sliding window")
-        for op in (WRITE_FP8_KV_OPERATION, QUANTIZE_QUERY_FP8_OPERATION, CONVERT_XQA_PAGES_OPERATION):
+        for op in (WRITE_FP8_KV_OPERATION, CONVERT_XQA_PAGES_OPERATION):
             if op.prepared is None:
                 raise RuntimeError(
                     f"Native FP8 KV requires {op.contract.operation} to be prepared at startup with Triton"
@@ -171,12 +170,12 @@ class FlashInferFp8KVBackend(FlashInferBackend):
         if cache.key is None or cache.value is None:
             raise RuntimeError(f"full-attention KV cache is missing for layer {layer.layer_id}")
         pages = (cache.key, cache.value)
-        write_fp8_kv(key, value, metadata.slot_mapping, *pages, *self._fixed_scales)
         query = q.view(-1, self.num_heads, self.head_dim)
         if decode_plan is not None:
+            write_fp8_kv(key, value, metadata.slot_mapping, *pages, *self._fixed_scales)
             output = decode_plan.run(query, pages, self._decode_workspace, self.scale, *self._fixed_scales)
         else:
-            query = quantize_query_fp8(query, 1.0)
+            query = write_fp8_kv(key, value, metadata.slot_mapping, *pages, *self._fixed_scales, query=query)
             output = self._active_paged_wrapper.run(
                 query, pages, k_scale=self._fixed_scales[0], v_scale=self._fixed_scales[1], q_scale=1.0
             )

@@ -42,28 +42,55 @@ if current_platform.is_cuda():
         heads: tl.constexpr,
         dim: tl.constexpr,
         capacity: tl.constexpr,
-        key_scale: tl.constexpr,
-        value_scale: tl.constexpr,
+        key_scale: tl.tensor,
+        value_scale: tl.tensor,
+        query: tl.tensor,
+        packed_query: tl.tensor,
+        query_token_stride: tl.constexpr,
+        query_head_stride: tl.constexpr,
+        query_channel_stride: tl.constexpr,
+        query_heads: tl.constexpr,
         block: tl.constexpr,
     ) -> None:
         token = tl.program_id(0)
-        head = tl.program_id(1)
+        tile = tl.program_id(1)
+        lane = tl.arange(0, block)
+        # Work on disjoint query and K/V tiles. The decode specialization
+        # eliminates the query branch and keeps a single head per program.
+        if query is not None:
+            kv_tiles: tl.constexpr = tl.cdiv(heads * dim, block)
+            if tile >= kv_tiles:
+                index = (tile - kv_tiles) * block + lane
+                source = (
+                    token * query_token_stride + index // dim * query_head_stride + index % dim * query_channel_stride
+                )
+                valid = index < query_heads * dim
+                q = tl.load(query + source, mask=valid, other=0).to(tl.float32)
+                destination = token * query_heads * dim + index
+                tl.store(packed_query + destination, tl.clamp(q, -448.0, 448.0), mask=valid)
+                return
         slot = tl.load(slots + token).to(tl.int64)
         if slot >= 0 and slot < capacity:
-            channel = tl.arange(0, block)
+            index = tile * block + lane
+            head, channel = index // dim, index % dim
+            valid = index < heads * dim
             k = tl.load(
                 key + token * key_token_stride + head * key_head_stride + channel * key_channel_stride,
-                mask=channel < dim,
+                mask=valid,
                 other=0,
             ).to(tl.float32)
             v = tl.load(
                 value + token * value_token_stride + head * value_head_stride + channel * value_channel_stride,
-                mask=channel < dim,
+                mask=valid,
                 other=0,
             ).to(tl.float32)
-            offset = (slot * heads + head) * dim + channel
-            tl.store(key_cache + offset, tl.clamp(k / key_scale, -448.0, 448.0), mask=channel < dim)
-            tl.store(value_cache + offset, tl.clamp(v / value_scale, -448.0, 448.0), mask=channel < dim)
+            if key_scale is not None:
+                k = k / key_scale
+            if value_scale is not None:
+                v = v / value_scale
+            offset = slot * heads * dim + index
+            tl.store(key_cache + offset, tl.clamp(k, -448.0, 448.0), mask=valid)
+            tl.store(value_cache + offset, tl.clamp(v, -448.0, 448.0), mask=valid)
 
     @register_kernel(
         name="cuda.triton.write_fp8_kv",
@@ -82,10 +109,21 @@ if current_platform.is_cuda():
         value_cache: torch.Tensor,
         key_scale: float,
         value_scale: float,
-    ) -> None:
+        query: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
         # The model and bound cache establish shapes/dtypes once, before serving.
         # All input strides are explicit, including compiler-selected head layouts.
-        _write_fp8[(key.shape[0], key.shape[1])](
+        query_heads = 0
+        packed_query = None
+        if query is not None:
+            query_heads = query.shape[1]
+            packed_query = torch.empty(query.shape, dtype=torch.float8_e4m3fn, device=query.device)
+        if not key.shape[0]:
+            return packed_query
+        tokens, heads, dim = key.shape
+        block = 1024 if query is not None and tokens >= 128 else triton.next_power_of_2(dim)
+        tiles = triton.cdiv(heads * dim, block) + triton.cdiv(query_heads * dim, block)
+        _write_fp8[(tokens, tiles)](
             key,
             value,
             slots,
@@ -100,11 +138,17 @@ if current_platform.is_cuda():
             key.shape[1],
             key.shape[2],
             key_cache.shape[0] * key_cache.shape[1],
-            key_scale,
-            value_scale,
-            block=triton.next_power_of_2(key.shape[2]),
-            num_warps=4,
+            # Pass non-unit scales at runtime to share compiled code across layers.
+            None if key_scale == 1.0 else key_scale,
+            None if value_scale == 1.0 else value_scale,
+            query,
+            packed_query,
+            *(query.stride() if query is not None else (0, 0, 0)),
+            query_heads,
+            block=block,
+            num_warps=4 if block >= 512 or query is None else 1,
         )
+        return packed_query
 
     @triton.jit
     def _convert_xqa_pages_kernel(
