@@ -260,7 +260,9 @@ TEST(OptionsTest, ValidatesNativeFP8BeforeEngineCreation) {
   execution.enable_torch_compile(/*value=*/false);
   EXPECT_DEATH(
       options.enable_torch_compile(/*value=*/true).validate(kModelType),
-      "Native FP8 KV does not support torch.compile");
+      "Native FP8 KV with torch.compile requires Qwen3");
+  options.enable_torch_compile(/*value=*/true).validate("qwen3");
+  options.enable_torch_compile(/*value=*/false);
   EXPECT_DEATH(
       {
         model_config.model_impl("cpp");

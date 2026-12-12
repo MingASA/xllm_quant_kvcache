@@ -238,8 +238,8 @@ class ModelExecutor:
         if enable_torch_compile:
             if enable_graph:
                 raise ValueError("enable_graph and enable_torch_compile cannot be enabled together")
-            if config.get("kv_cache_dtype") == "fp8_e4m3":
-                raise ValueError("Native FP8 KV does not support torch.compile")
+            if config.get("kv_cache_dtype") == "fp8_e4m3" and config.get("model_type") != "qwen3":
+                raise ValueError("Native FP8 KV with torch.compile requires Qwen3")
         self.model = model
         configure_runtime = getattr(model, "configure_runtime", None)
         if configure_runtime is not None:
