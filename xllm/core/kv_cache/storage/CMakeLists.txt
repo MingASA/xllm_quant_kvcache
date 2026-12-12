@@ -57,6 +57,7 @@ cc_library(
     glog::glog
     torch
     $<$<BOOL:${USE_MLU}>:cndrv>
+    $<$<BOOL:${USE_CUDA}>:cudart>
     $<$<BOOL:${USE_NPU}>:ascendcl>
     $<$<BOOL:${USE_NPU}>:torch_npu>
 )

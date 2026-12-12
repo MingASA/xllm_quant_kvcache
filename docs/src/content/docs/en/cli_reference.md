@@ -115,7 +115,7 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | `prefetch_timeout` | `uint32` | `0` | Stops issuing new KV Cache Store prefetch batches after the timeout and waits for in-flight batches; `0` waits indefinitely. |
 | `prefetch_batch_size` | `uint32` | `2` | Copy batch size for prefetching from KV Cache Store. |
 | `layers_wise_copy_batchs` | `uint32` | `4` | Number of batches for layer-wise H2D copy. |
-| `host_blocks_factor` | `double` | `0.0` | Host block factor, for example `host block num = host_blocks_factor * hbm block num`. |
+| `host_blocks_factor` | `double` | `0.0` | Host block factor, for example `host block num = host_blocks_factor * hbm block num`. Values above 1 enable local prefix offload. On CUDA this requires the Python Executor and `fp8_e4m3`. Each worker keeps page-locked Host K/V in E4M3 with the same fixed checkpoint scales. PD and external Store remain disabled for this format. |
 | `enable_fabric_host_kv` | `bool` | `false` | Use Ascend Fabric H2D/D2H for Host KV. Requires an Ascend910_9382, Ascend910_9392 or Ascend910B2, the matching `xllm-kernel` package, reserved 2 MiB HugeTLB pages for payloads and controls, ND device storage with contiguous block rows and 32-byte-aligned copy units (one history row for Conv checkpoints), and `host_blocks_factor > 1`. With Store disabled, Workers on one host in the same IPC namespace share one Host block allocator and one payload per distinct KV shard. Control slots and device mappings remain per Worker. |
 | `enable_fabric_prefill_offload` | `bool` | `true` | Write Fabric Host KV during prefill as model layers finish. Disable to copy completed blocks in bulk. |
 | `enable_kvcache_store` | `bool` | `false` | Whether to enable KV Cache Store. |

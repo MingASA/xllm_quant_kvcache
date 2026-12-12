@@ -86,6 +86,18 @@ if(USE_NPU OR USE_CUDA OR USE_ILU OR USE_DCU)
   endif()
 endif()
 
+if(USE_CUDA)
+  cc_test(
+    NAME
+      cuda_host_kv_transfer_test
+    SRCS
+      cuda_host_kv_transfer_test.cpp
+    DEPS
+      :platform
+      GTest::gtest_main
+  )
+endif()
+
 if(USE_DCU)
   add_subdirectory(dcu)
 endif()

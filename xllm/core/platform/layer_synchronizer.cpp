@@ -19,6 +19,8 @@ limitations under the License.
 #include "platform/npu/npu_layer_synchronizer.h"
 #elif defined(USE_MLU)
 #include "platform/mlu/mlu_layer_synchronizer.h"
+#elif defined(USE_CUDA)
+#include "core/platform/cuda/host_kv_transfer.h"
 #endif
 
 namespace xllm {
@@ -118,6 +120,13 @@ std::shared_ptr<LayerSynchronizer> create_layer_synchronizer(
 #else
   return std::make_shared<MLULayerSynchronizerAdapter>(num_layers);
 #endif
+}
+
+#elif defined(USE_CUDA)
+
+std::shared_ptr<LayerSynchronizer> create_layer_synchronizer(
+    int64_t num_layers) {
+  return std::make_shared<cuda::CUDALayerSynchronizer>(num_layers);
 }
 
 #else

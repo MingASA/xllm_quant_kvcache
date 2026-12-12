@@ -120,9 +120,16 @@ std::optional<std::string> validate_host_cache_options(
         "instance role");
   }
 
-  // Quantized KV caches add scale tensors whose host offload and restore
-  // lifecycle is not supported consistently by the common path yet.
-  if (options.kv_cache_dtype != "auto") {
+  // CUDA E4M3 pages use immutable checkpoint scales owned by this worker.
+  // Local restores preserve their meaning without any per-page scale tensors.
+  bool needs_scale_transfer = options.kv_cache_dtype != "auto";
+#if defined(USE_CUDA)
+  if (options.kv_cache_dtype == "fp8_e4m3") {
+    needs_scale_transfer =
+        options.enable_disagg_pd || options.enable_kvcache_store;
+  }
+#endif
+  if (needs_scale_transfer) {
     violations.emplace_back(
         "quantized KV cache scales are not transferred to host memory; set "
         "--kv_cache_dtype=auto");
