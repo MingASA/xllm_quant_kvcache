@@ -117,8 +117,9 @@ void Options::validate(std::string_view model_type) const {
   if (kv_cache_dtype() == "fp8_e4m3") {
 #if defined(USE_CUDA)
     CHECK(is_python) << "Native FP8 KV requires the CUDA Python Executor.";
-    CHECK(!enable_torch_compile())
-        << "Native FP8 KV does not support torch.compile.";
+    CHECK(!enable_torch_compile() || model_type.empty() ||
+          model_type == "qwen3")
+        << "Native FP8 KV with torch.compile requires Qwen3.";
     CHECK(!KVCacheConfig::get_instance().enable_vmm_kvcache())
         << "Native FP8 KV requires resident pages; VMM is not supported.";
     CHECK_EQ(num_speculative_tokens(), 0)

@@ -28,6 +28,7 @@ from scripts.logger import logger
 from xllm.python.attention.backend import AttentionMetadata, LayerCache
 from xllm.python.attention.flashinfer import FlashInferBackend
 from xllm.python.attention.xqa_decode import _XQA_PAGE_SIZES, XQADecodePlan
+from xllm.python.model_executor.forward_context import get_forward_context
 
 if TYPE_CHECKING:
     from xllm.python.layers.attention import Attention
@@ -158,6 +159,20 @@ class FlashInferFp8KVBackend(FlashInferBackend):
         self._active_xqa_plan = plan
 
     def execute(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer: Attention) -> torch.Tensor:
+        cache = self._kv_caches[layer.layer_id]
+        if cache.key is None or cache.value is None:
+            raise RuntimeError(f"full-attention KV cache is missing for layer {layer.layer_id}")
+        if torch.compiler.is_compiling():
+            return _compiled_fp8_attention(q, k, v, cache.key, cache.value)
+        return self._run_attention(q, k, v, (cache.key, cache.value))
+
+    def _run_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        pages: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
         metadata = self._metadata
         if metadata is None:
             raise RuntimeError("Native KV prepare() was not called")
@@ -167,10 +182,6 @@ class FlashInferFp8KVBackend(FlashInferBackend):
             raise RuntimeError("XQA decode plan must be prepared before writing KV")
         key = k.view(-1, self.num_kv_heads, self.head_dim)
         value = v.view(-1, self.num_kv_heads, self.head_dim)
-        cache = self._kv_caches[layer.layer_id]
-        if cache.key is None or cache.value is None:
-            raise RuntimeError(f"full-attention KV cache is missing for layer {layer.layer_id}")
-        pages = (cache.key, cache.value)
         write_fp8_kv(key, value, metadata.slot_mapping, *pages, *self._fixed_scales)
         query = q.view(-1, self.num_heads, self.head_dim)
         if decode_plan is not None:
@@ -198,3 +209,22 @@ class FlashInferFp8KVBackend(FlashInferBackend):
             "max_context_tokens": self._max_context_tokens,
             "resident_KV_bytes": resident_bytes,
         }
+
+
+# Keep the live FlashInfer plan outside Dynamo guards. Explicitly declare
+# resident page mutations so Inductor orders the scatter with its consumers.
+@torch.library.custom_op("xllm_python::fp8_attention", mutates_args=("key_cache", "value_cache"), device_types="cuda")
+def _compiled_fp8_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, key_cache: torch.Tensor, value_cache: torch.Tensor
+) -> torch.Tensor:
+    backend = get_forward_context().attention_backend
+    if not isinstance(backend, FlashInferFp8KVBackend):
+        raise RuntimeError("FP8 attention requires an active FlashInfer FP8 backend")
+    return backend._run_attention(q, k, v, (key_cache, value_cache))
+
+
+@_compiled_fp8_attention.register_fake
+def _fp8_attention_meta(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, key_cache: torch.Tensor, value_cache: torch.Tensor
+) -> torch.Tensor:
+    return q.new_empty(q.flatten(1).shape)

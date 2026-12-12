@@ -386,3 +386,83 @@ def test_native_attention_matches_dense_reference(
     relative_l2 = (actual - expected).norm(dim=-1) / expected.norm(dim=-1)
     assert relative_l2.max().item() < fp8.eps / 2
     torch.testing.assert_close(actual, torch.stack(rounded_reference), atol=0.005, rtol=0.005)
+
+
+@pytest.mark.skipif(not _SM90, reason="requires SM90")
+@torch.inference_mode()
+def test_fp8_inductor_reuses_live_plans_and_resident_storage(tmp_path: Path) -> None:
+    pytest.importorskip("triton")
+    pytest.importorskip("flashinfer")
+    from xllm.python.model_executor.executor import ModelExecutor
+    from xllm.python.models.qwen3 import Qwen3ForCausalLM
+
+    (tmp_path / "config.json").write_text('{"quantization_config":{"kv_cache_scales":{"k":0.125,"v":0.5}}}')
+    device = torch.device("cuda", torch.cuda.current_device())
+    config = {
+        "model_type": "qwen3",
+        "model_path": str(tmp_path),
+        "kv_cache_dtype": "fp8_e4m3",
+        "hidden_size": 1024,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 1,
+        "head_dim": 128,
+        "intermediate_size": 512,
+        "vocab_size": 256,
+        "max_position_embeddings": 128,
+        "max_seqs_per_batch": 2,
+        "dtype": "bfloat16",
+    }
+    model = Qwen3ForCausalLM(config, {}, device).eval()
+    rng = torch.Generator(device=device).manual_seed(401)
+    for param in model.parameters():
+        if param.ndim == 1:
+            param.fill_(1)
+        else:
+            param.normal_(std=0.02, generator=rng)
+    executors = []
+    pages = []
+    for compiled in (False, True):
+        executor = ModelExecutor(model, dict(config, enable_torch_compile=compiled), {})
+        key = torch.zeros((8192, 16, 1, 128), device=device, dtype=torch.float8_e4m3fn)
+        cache = LayerCache(key, torch.zeros_like(key))
+        executor.bind_kv_caches([cache])
+        executors.append(executor)
+        pages.append(cache)
+    assert executors[1].inductor_runner is not None
+
+    def ids(*values: int) -> torch.Tensor:
+        return torch.tensor(values, dtype=torch.int32, device=device)
+
+    # Same-shaped decode steps can select different pages without recompiling.
+    for page, start, end in ((2, 0, 3), (1, 0, 1), (2, 3, 4), (1, 1, 2)):
+        tokens = torch.arange(start, end, device=device, dtype=torch.int32)
+        metadata = SimpleNamespace(
+            is_prefill=end - start > 1,
+            is_chunked_prefill=False,
+            max_query_len=end - start,
+            qo_indptr=ids(0, end - start),
+            slot_mapping=page * 16 + tokens,
+            kv_seq_lens_host=torch.tensor([end], dtype=torch.int32),
+            paged_kv_indptr=ids(0, 1),
+            paged_kv_indices=ids(page),
+            paged_kv_last_page_len=ids(end),
+        )
+        args = (tokens + page, tokens, metadata)
+        expected = executors[0].execute(*args)
+        torch.cuda.reset_peak_memory_stats(device)
+        before = torch.cuda.memory_allocated(device)
+        if start == 1:
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+                actual = executors[1].execute(*args)
+            assert any(event.key == "xllm_python::fp8_attention" for event in profile.key_averages())
+        else:
+            actual = executors[1].execute(*args)
+        if start:
+            # A functionalized full-cache clone would exceed one 16 MiB page bank.
+            assert torch.cuda.max_memory_allocated(device) - before < key.nbytes
+        torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.005)
+        for field in ("key", "value"):
+            new = getattr(pages[1], field)[page, :end]
+            reference = getattr(pages[0], field)[page, :end]
+            assert torch.equal(new.view(torch.uint8), reference.view(torch.uint8))
