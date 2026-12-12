@@ -23,6 +23,14 @@ from pathlib import Path
 import torch
 
 from .model_weight_loader import ModelWeightLoader
+from .scoped_weight_loader import ScopedWeightLoader
+
+
+def _kv_scale(name: str, value: object) -> float:
+    limits = torch.finfo(torch.float32)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not limits.tiny <= value <= limits.max:
+        raise ValueError(f"{name} must be a finite positive normal FP32 value")
+    return float(value)
 
 
 def load_kv_cache_scales(model_path: str | Path) -> tuple[float, float]:
@@ -36,12 +44,48 @@ def load_kv_cache_scales(model_path: str | Path) -> tuple[float, float]:
     scales = quant_config.get("kv_cache_scales", {})
     if not isinstance(scales, dict):
         raise ValueError("quantization_config.kv_cache_scales must be an object")
-    key, value = scales.get("k", 1.0), scales.get("v", 1.0)
-    limits = torch.finfo(torch.float32)
-    for name, scale in (("k", key), ("v", value)):
-        if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not limits.tiny <= scale <= limits.max:
-            raise ValueError(f"kv_cache_scales.{name} must be a finite positive normal FP32 value")
-    return float(key), float(value)
+    return _kv_scale("kv_cache_scales.k", scales.get("k", 1.0)), _kv_scale("kv_cache_scales.v", scales.get("v", 1.0))
+
+
+class KVCacheScales:
+    """Fixed per-layer K/V dequantization scales, shared by all TP ranks and pages."""
+
+    def __init__(self, defaults: tuple[float, float]) -> None:
+        self.defaults = defaults
+        self._layers: tuple[tuple[float, float], ...] | None = None
+
+    @staticmethod
+    def tensor_names(layer: int, name: str) -> tuple[str, ...]:
+        # Some checkpoints store the scale on the split or fused projection.
+        prefix = f"layers.{layer}.self_attn."
+        return tuple(f"{prefix}{proj}{name}_scale" for proj in ("", "attn.", f"{name}_proj.", "qkv_proj."))
+
+    def load(self, backbone: ScopedWeightLoader, num_layers: int) -> None:
+        def read(layer: int, name: str, default: float) -> float:
+            keys = [k for k in self.tensor_names(layer, name) if backbone.has(k)]
+            if not keys:
+                return default
+            if len(keys) != 1:
+                raise ValueError(f"Ambiguous KV cache scale tensors: {keys}")
+            key = keys[0]
+            tensor = backbone.get_tensor(key)
+            if not tensor.is_floating_point() or tensor.numel() != 1:
+                raise ValueError(f"{key} must be a single floating-point scale")
+            return _kv_scale(key, tensor.item())
+
+        scales = tuple((read(i, "k", self.defaults[0]), read(i, "v", self.defaults[1])) for i in range(num_layers))
+        # The graph captures scalar arguments and live pages retain their original encoding.
+        if self._layers is None:
+            self._layers = scales
+        elif self._layers != scales:
+            raise ValueError("Cannot change KV cache scales when reloading weights")
+
+    def bind(self, num_layers: int) -> tuple[tuple[float, float], ...]:
+        if self._layers is None:
+            self._layers = (self.defaults,) * num_layers
+        if len(self._layers) != num_layers:
+            raise ValueError("Checkpoint KV cache scale count does not match the cache layer layout")
+        return self._layers
 
 
 class W8A8WeightLoader(ModelWeightLoader):

@@ -33,6 +33,7 @@ import torch.nn as nn
 
 if TYPE_CHECKING:
     from xllm.python.model_loader import StateDictLike
+    from xllm.python.model_loader.quantized_weight_loader import KVCacheScales
 
 
 def pick_config_value(config: Mapping[str, Any], *keys: str, default: Any = None) -> Any:
@@ -82,6 +83,7 @@ class PyModelBase(nn.Module):
 
     model: nn.Module
     lm_head: nn.Module | None
+    kv_cache_scales: KVCacheScales | None = None
     hidden_rotation: torch.Tensor | None = None
     _lm_head_rotation: torch.Tensor | None = None
 

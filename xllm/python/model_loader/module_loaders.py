@@ -27,6 +27,7 @@ from typing import Protocol, TypeGuard
 import torch
 
 from .parallel_load_context import ParallelLoadContext
+from .quantized_weight_loader import KVCacheScales
 from .scoped_weight_loader import ScopedWeightLoader
 from .sharding import gqa_qkv_shards
 
@@ -187,6 +188,7 @@ def load_causal_lm_weights(
     tie_word_embeddings: bool,
     load_embedding: bool = True,
     embed_fallback: bool = False,
+    kv_cache_scales: KVCacheScales | None = None,
 ) -> ScopedWeightLoader:
     """Load a standard causal-LM backbone (embedding, layers, norm) and its output head.
 
@@ -197,6 +199,8 @@ def load_causal_lm_weights(
     from the checkpoint fall back to the tied embedding.
     """
     backbone = all_weights.bind_source_root("norm.weight")
+    if kv_cache_scales is not None:
+        kv_cache_scales.load(backbone, len(model.layers))
     if load_embedding:
         if model.embed_tokens is None:
             raise ValueError("load_embedding=True requires a model.embed_tokens module")

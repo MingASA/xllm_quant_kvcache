@@ -26,6 +26,7 @@ import torch
 from tests.python.model_config_test_utils import split_parallel_config
 from tests.python.phi3_test_utils import StateDict as _StateDict
 from xllm.python import registry
+from xllm.python.model_loader.quantized_weight_loader import KVCacheScales
 from xllm.python.models.phi3 import Phi3Config, Phi3ForCausalLM
 from xllm.python.registry import get_model_class
 
@@ -128,6 +129,20 @@ def test_production_loader_shards_each_fused_group_and_endpoints(rank: int) -> N
             expected = source
         torch.testing.assert_close(parameter, expected, rtol=0, atol=0)
         torch.testing.assert_close(tensors[name], before[name], rtol=0, atol=0)
+
+
+def test_optional_kv_scales_are_scoped_to_quantized_loading() -> None:
+    tensors = _checkpoint()
+    name = "model.layers.1.self_attn.qkv_proj.k_scale"
+    tensors[name] = torch.tensor(0.25)
+    model = Phi3ForCausalLM(*split_parallel_config(_CONFIG), torch.device("cpu"))
+    with pytest.raises(ValueError, match="unexpected checkpoint weight"):
+        model.load_weights([_StateDict(tensors)])
+    model.kv_cache_scales = KVCacheScales((0.125, 0.5))
+    model.load_weights([_StateDict(tensors)])
+    assert model.kv_cache_scales.bind(2) == ((0.125, 0.5), (0.25, 0.5))
+    with pytest.raises(ValueError, match="duplicate"):
+        model.load_weights([_StateDict(tensors), _StateDict({name: torch.tensor(0.25)})])
 
 
 def test_tp1_consumes_every_weight_exactly() -> None:

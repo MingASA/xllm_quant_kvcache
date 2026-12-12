@@ -28,6 +28,7 @@ from scripts.logger import logger
 from xllm.python.attention.backend import AttentionMetadata, LayerCache
 from xllm.python.attention.flashinfer import FlashInferBackend
 from xllm.python.attention.xqa_decode import _XQA_PAGE_SIZES, XQADecodePlan
+from xllm.python.model_loader.quantized_weight_loader import KVCacheScales
 
 if TYPE_CHECKING:
     from xllm.python.layers.attention import Attention
@@ -71,7 +72,8 @@ class FlashInferFp8KVBackend(FlashInferBackend):
         self._graph_xqa_plans: dict[int, XQADecodePlan] = {}
         self._eager_xqa_plan: XQADecodePlan | None = None
         self._active_xqa_plan: XQADecodePlan | None = None
-        self._fixed_scales = fixed_scales
+        self.kv_cache_scales = KVCacheScales(fixed_scales)
+        self._layer_scales: tuple[tuple[float, float], ...] = ()
         super().__init__(num_heads, num_kv_heads, head_dim, scale, sliding_window, device, dtype, causal=causal)
         # FlashInfer requires a zeroed workspace on first use. In
         # particular, its first 8MiB hold atomic CTA completion counters.
@@ -119,6 +121,7 @@ class FlashInferFp8KVBackend(FlashInferBackend):
                 )
         if geometry is None:
             raise ValueError("Native KV requires full-attention resident pages")
+        self._layer_scales = self.kv_cache_scales.bind(len(kv_caches))
         self._kv_caches = kv_caches
         logger.info("Native KV backend bound: %s", json.dumps(self.native_kv_runtime_info(), sort_keys=True))
 
@@ -171,15 +174,14 @@ class FlashInferFp8KVBackend(FlashInferBackend):
         if cache.key is None or cache.value is None:
             raise RuntimeError(f"full-attention KV cache is missing for layer {layer.layer_id}")
         pages = (cache.key, cache.value)
-        write_fp8_kv(key, value, metadata.slot_mapping, *pages, *self._fixed_scales)
+        key_scale, value_scale = self._layer_scales[layer.layer_id]
+        write_fp8_kv(key, value, metadata.slot_mapping, *pages, key_scale, value_scale)
         query = q.view(-1, self.num_heads, self.head_dim)
         if decode_plan is not None:
-            output = decode_plan.run(query, pages, self._decode_workspace, self.scale, *self._fixed_scales)
+            output = decode_plan.run(query, pages, self._decode_workspace, self.scale, key_scale, value_scale)
         else:
             query = quantize_query_fp8(query, 1.0)
-            output = self._active_paged_wrapper.run(
-                query, pages, k_scale=self._fixed_scales[0], v_scale=self._fixed_scales[1], q_scale=1.0
-            )
+            output = self._active_paged_wrapper.run(query, pages, k_scale=key_scale, v_scale=value_scale, q_scale=1.0)
         return output.view(-1, self.num_heads * self.head_dim)
 
     def native_kv_runtime_info(self) -> dict[str, object]:
@@ -189,8 +191,11 @@ class FlashInferFp8KVBackend(FlashInferBackend):
         return {
             "kv_cache_dtype": "fp8_e4m3",
             "resident_layout": "NHD",
-            "k_scale": self._fixed_scales[0],
-            "v_scale": self._fixed_scales[1],
+            "k_scale": self.kv_cache_scales.defaults[0],
+            "v_scale": self.kv_cache_scales.defaults[1],
+            "layer_scale_overrides": {
+                i: scales for i, scales in enumerate(self._layer_scales) if scales != self.kv_cache_scales.defaults
+            },
             "prefill_backend": "fa3",
             "decode_backend": "xqa",
             "prefill_query_dtype": str(torch.float8_e4m3fn),

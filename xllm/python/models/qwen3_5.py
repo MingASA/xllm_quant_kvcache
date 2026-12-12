@@ -384,6 +384,7 @@ class Qwen3_5ForCausalLM(PyModelBase):
             self.lm_head.weight,
             all_weights,
             context,
+            kv_cache_scales=self.kv_cache_scales,
             tie_word_embeddings=self.cfg.tie_word_embeddings,
             embed_fallback=True,
         )
