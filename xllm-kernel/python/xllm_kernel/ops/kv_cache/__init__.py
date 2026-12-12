@@ -160,18 +160,20 @@ def write_fp8_kv(
     value_scale: float,
     *,
     query: torch.Tensor | None = None,
+    quantize_query: bool = True,
 ) -> torch.Tensor | None:
     """Scatter strided BF16/FP16 [T,H,D] rows into disjoint contiguous NHD E4M3 pages.
 
     Each K/V element is divided in FP32 by its positive fixed scale, clamped to
     [-448, 448], then cast to E4M3FN. The contiguous integer slot vector has T
     elements. In-range slots must be unique; out-of-range slots are ignored.
-    If query is provided, also return its packed, unit-scale E4M3 conversion.
+    When given a query, return a packed unit-scale E4M3 query for FA3.
+    Set quantize_query=False to pack strided XQA queries at their input dtype.
     It shares the token and channel dimensions with K/V but may have more
     heads. Padding slots suppress only the cache writes.
     """
     return WRITE_FP8_KV_OPERATION.get_prepared().function(
-        key, value, slots, key_cache, value_cache, key_scale, value_scale, query
+        key, value, slots, key_cache, value_cache, key_scale, value_scale, query, quantize_query
     )
 
 

@@ -171,11 +171,21 @@ class FlashInferFp8KVBackend(FlashInferBackend):
             raise RuntimeError(f"full-attention KV cache is missing for layer {layer.layer_id}")
         pages = (cache.key, cache.value)
         query = q.view(-1, self.num_heads, self.head_dim)
-        if decode_plan is not None:
+        if decode_plan is not None and query.is_contiguous():
             write_fp8_kv(key, value, metadata.slot_mapping, *pages, *self._fixed_scales)
+        else:
+            query = write_fp8_kv(
+                key,
+                value,
+                metadata.slot_mapping,
+                *pages,
+                *self._fixed_scales,
+                query=query,
+                quantize_query=decode_plan is None,
+            )
+        if decode_plan is not None:
             output = decode_plan.run(query, pages, self._decode_workspace, self.scale, *self._fixed_scales)
         else:
-            query = write_fp8_kv(key, value, metadata.slot_mapping, *pages, *self._fixed_scales, query=query)
             output = self._active_paged_wrapper.run(
                 query, pages, k_scale=self._fixed_scales[0], v_scale=self._fixed_scales[1], q_scale=1.0
             )

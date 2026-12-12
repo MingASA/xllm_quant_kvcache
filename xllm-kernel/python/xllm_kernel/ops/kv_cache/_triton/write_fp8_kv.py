@@ -55,8 +55,8 @@ if current_platform.is_cuda():
         token = tl.program_id(0)
         tile = tl.program_id(1)
         lane = tl.arange(0, block)
-        # Work on disjoint query and K/V tiles. The decode specialization
-        # eliminates the query branch and keeps a single head per program.
+        # Already packed decode queries need no query tiles. For strided
+        # projections XQA still requires the original BF16/FP16 values.
         if query is not None:
             kv_tiles: tl.constexpr = tl.cdiv(heads * dim, block)
             if tile >= kv_tiles:
@@ -65,9 +65,11 @@ if current_platform.is_cuda():
                     token * query_token_stride + index // dim * query_head_stride + index % dim * query_channel_stride
                 )
                 valid = index < query_heads * dim
-                q = tl.load(query + source, mask=valid, other=0).to(tl.float32)
+                q = tl.load(query + source, mask=valid, other=0)
+                if packed_query.dtype.element_ty != query.dtype.element_ty:
+                    q = tl.clamp(q.to(tl.float32), -448.0, 448.0)
                 destination = token * query_heads * dim + index
-                tl.store(packed_query + destination, tl.clamp(q, -448.0, 448.0), mask=valid)
+                tl.store(packed_query + destination, q, mask=valid)
                 return
         slot = tl.load(slots + token).to(tl.int64)
         if slot >= 0 and slot < capacity:
@@ -110,6 +112,7 @@ if current_platform.is_cuda():
         key_scale: float,
         value_scale: float,
         query: torch.Tensor | None = None,
+        quantize_query: bool = True,
     ) -> torch.Tensor | None:
         # The model and bound cache establish shapes/dtypes once, before serving.
         # All input strides are explicit, including compiler-selected head layouts.
@@ -117,7 +120,8 @@ if current_platform.is_cuda():
         packed_query = None
         if query is not None:
             query_heads = query.shape[1]
-            packed_query = torch.empty(query.shape, dtype=torch.float8_e4m3fn, device=query.device)
+            output_dtype = torch.float8_e4m3fn if quantize_query else query.dtype
+            packed_query = torch.empty(query.shape, dtype=output_dtype, device=query.device)
         if not key.shape[0]:
             return packed_query
         tokens, heads, dim = key.shape

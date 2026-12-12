@@ -390,11 +390,15 @@ def test_native_attention_matches_dense_reference(
 
 @pytest.mark.skipif(not _SM90, reason="requires SM90")
 @pytest.mark.parametrize(
-    ("dtype", "dim", "scales", "tokens"),
-    [(torch.bfloat16, 128, (1.0, 0.375), 7), (torch.float16, 256, (0.25, 1.0), 131)],
+    ("dtype", "dim", "scales", "tokens", "quantize"),
+    [
+        (torch.bfloat16, 128, (1.0, 0.375), 7, True),
+        (torch.bfloat16, 128, (1.0, 1.0), 32, False),
+        (torch.float16, 256, (0.25, 1.0), 131, True),
+    ],
 )
 def test_fused_fp8_qkv_replays_strided_inputs(
-    dtype: torch.dtype, dim: int, scales: tuple[float, float], tokens: int
+    dtype: torch.dtype, dim: int, scales: tuple[float, float], tokens: int, quantize: bool
 ) -> None:
     pytest.importorskip("triton")
     from xllm_kernel.ops.kv_cache import write_fp8_kv
@@ -405,14 +409,14 @@ def test_fused_fp8_qkv_replays_strided_inputs(
     slots[1] = -1
     slots[2] = 160
     pages = [torch.zeros((10, 16, 2, dim), device="cuda", dtype=torch.float8_e4m3fn) for _ in range(2)]
-    write_fp8_kv(k, v, slots, *pages, *scales, query=q)
+    write_fp8_kv(k, v, slots, *pages, *scales, query=q, quantize_query=quantize)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        packed = write_fp8_kv(k, v, slots, *pages, *scales, query=q)
+        packed = write_fp8_kv(k, v, slots, *pages, *scales, query=q, quantize_query=quantize)
     projection.mul_(300)
     graph.replay()
     assert packed is not None and packed.is_contiguous()
-    expected = q.float().clamp(-448, 448).to(torch.float8_e4m3fn)
+    expected = q.float().clamp(-448, 448).to(torch.float8_e4m3fn) if quantize else q.contiguous()
     assert torch.equal(packed.view(torch.uint8), expected.view(torch.uint8))
     valid = (slots >= 0) & (slots < 160)
     for source, page, scale in zip((k, v), pages, scales, strict=True):
