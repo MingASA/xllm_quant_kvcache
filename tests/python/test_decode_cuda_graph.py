@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -63,22 +64,34 @@ def test_cuda_graph_output_snapshots_preserve_structure_and_ownership(kind: str)
 
 
 @pytest.mark.parametrize("layers_to_capture", [(), (1, 0)])
-@pytest.mark.parametrize("query_width", [1, 4])
+@pytest.mark.parametrize(
+    ("query_width", "cache_dtype"),
+    [(1, torch.bfloat16), (4, torch.bfloat16), pytest.param(4, torch.float8_e4m3fn, id="fp8")],
+)
 @torch.inference_mode()
 def test_qwen3_cuda_graph_preserves_outputs_across_replays(
-    layers_to_capture: tuple[int, ...], query_width: int
+    layers_to_capture: tuple[int, ...], query_width: int, cache_dtype: torch.dtype, tmp_path: Path
 ) -> None:
     if not current_platform.is_cuda() or not torch.cuda.is_available():
         pytest.skip("requires a CUDA device")
     pytest.importorskip("flashinfer")
     device = torch.device("cuda", torch.cuda.current_device())
+    fp8 = cache_dtype == torch.float8_e4m3fn
+    if fp8:
+        if torch.cuda.get_device_capability(device) != (9, 0):
+            pytest.skip("requires SM90")
+        pytest.importorskip("triton")
+        (tmp_path / "config.json").write_text('{"quantization_config":{"kv_cache_scales":{"k":0.125,"v":0.5}}}')
+    head_dim, kv_heads = (128, 1) if fp8 else (64, 2)
     config = {
         "model_type": "qwen3",
-        "hidden_size": 256,
+        "model_path": str(tmp_path),
+        "kv_cache_dtype": "fp8_e4m3" if fp8 else "auto",
+        "hidden_size": 4 * head_dim,
         "num_hidden_layers": 2,
         "num_attention_heads": 4,
-        "num_key_value_heads": 2,
-        "head_dim": 64,
+        "num_key_value_heads": kv_heads,
+        "head_dim": head_dim,
         "intermediate_size": 512,
         "vocab_size": 256,
         "max_position_embeddings": 128,
@@ -108,8 +121,8 @@ def test_qwen3_cuda_graph_preserves_outputs_across_replays(
         executor.bind_kv_caches(
             [
                 LayerCache(
-                    torch.zeros(4, 128, 2, 64, dtype=torch.bfloat16, device=device),
-                    torch.zeros(4, 128, 2, 64, dtype=torch.bfloat16, device=device),
+                    torch.zeros(4, 128, kv_heads, head_dim, dtype=cache_dtype, device=device),
+                    torch.zeros(4, 128, kv_heads, head_dim, dtype=cache_dtype, device=device),
                 )
                 for _ in range(2)
             ]
@@ -171,3 +184,87 @@ def test_qwen3_cuda_graph_preserves_outputs_across_replays(
     # Reusing the same bucket must not overwrite either previously returned tensor.
     for result, reference in retained:
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_fp8_verification_graph_overwrites_rejected_tail_and_skips_padding() -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("requires SM90")
+    pytest.importorskip("triton")
+    pytest.importorskip("flashinfer")
+    from xllm.python.attention.flashinfer_fp8_kv import FlashInferFp8KVBackend
+
+    device = torch.device("cuda")
+    width, heads, dim, page = 4, 8, 128, 16
+    backend = FlashInferFp8KVBackend(
+        heads,
+        1,
+        dim,
+        dim**-0.5,
+        0,
+        device,
+        torch.bfloat16,
+        "fp8_e4m3",
+        fixed_scales=(0.125, 0.5),
+        max_context_tokens=32,
+    )
+    pages = [torch.zeros(4, page, 1, dim, dtype=torch.float8_e4m3fn, device=device) for _ in range(2)]
+    backend.bind_kv_caches([LayerCache(*pages)])
+    layer = SimpleNamespace(layer_id=0)
+    # A 13-token prefix occupies page 2. Verification crosses into page 1.
+    # Uniform zero queries make the expected causal output a running mean.
+    q = torch.zeros(2 * width, heads, dim, dtype=torch.bfloat16, device=device)
+    k = torch.ones(2 * width, 1, dim, dtype=q.dtype, device=device)
+    v = torch.full_like(k, 4)
+    indptr = torch.tensor([0, 2, 3], dtype=torch.int32)
+    tails = torch.tensor([1, 4], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        is_prefill=False,
+        is_chunked_prefill=False,
+        max_query_len=width,
+        qo_indptr=torch.tensor([0, 4, 8], dtype=torch.int32, device=device),
+        kv_seq_lens_host=torch.tensor([17, 4], dtype=torch.int32),
+        paged_kv_indptr_host=indptr,
+        paged_kv_last_page_len_host=tails,
+        paged_kv_indptr=indptr.cuda(),
+        paged_kv_last_page_len=tails.cuda(),
+        paged_kv_indices=torch.tensor([2, 1, 3], dtype=torch.int32, device=device),
+        slot_mapping=torch.tensor([45, 46, 47, 16, 48, 49, 50, 51], dtype=torch.int32, device=device),
+    )
+    backend.prepare(metadata, graph_mode=True)
+    backend.execute(q, k, v, layer)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = backend.execute(q, k, v, layer)
+    graph.replay()
+    torch.testing.assert_close(output[width:], torch.full_like(output[width:], 4))
+
+    # Accept only the first input token. Omit the second request from the
+    # next step, leaving its old index in the reusable graph buffer.
+    indptr[2] = 2
+    tails[:] = torch.tensor([2, 1], dtype=torch.int32)
+    metadata.kv_seq_lens_host[:] = torch.tensor([18, 0], dtype=torch.int32)
+    metadata.slot_mapping.copy_(torch.tensor([46, 47, 16, 17, -1, -1, -1, -1], dtype=torch.int32))
+    v.fill_(-2)
+    backend.prepare(metadata, graph_mode=True)
+    graph.replay()
+    expected = torch.tensor([2 / 15, 0, -2 / 17, -4 / 18], dtype=q.dtype, device=device)
+    torch.testing.assert_close(output[:width], expected[:, None].expand_as(output[:width]), atol=0.002, rtol=0)
+    assert not output[width:].any()
+    values = pages[1].float().view(-1, dim)
+    assert (values[45] == 8).all()
+    assert (values[[46, 47, 16, 17]] == -4).all()
+    assert (values[48:52] == 8).all()
+
+    # Roll back across the page boundary. A one-token step now uses XQA
+    # and must ignore the rejected tokens still resident in page 1.
+    metadata.max_query_len = 1
+    metadata.kv_seq_lens_host = torch.tensor([16], dtype=torch.int32)
+    metadata.paged_kv_indptr = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    metadata.paged_kv_last_page_len = torch.tensor([16], dtype=torch.int32, device=device)
+    metadata.paged_kv_indices = metadata.paged_kv_indices[:1]
+    metadata.slot_mapping = metadata.slot_mapping[1:2]
+    v[0].fill_(2)
+    backend.prepare(metadata)
+    decoded = backend.execute(q[:1], k[:1], v[:1], layer)
+    torch.testing.assert_close(decoded, torch.full_like(decoded, 0.25), atol=0.002, rtol=0)

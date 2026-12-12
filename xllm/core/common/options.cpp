@@ -121,8 +121,14 @@ void Options::validate(std::string_view model_type) const {
         << "Native FP8 KV does not support torch.compile.";
     CHECK(!KVCacheConfig::get_instance().enable_vmm_kvcache())
         << "Native FP8 KV requires resident pages; VMM is not supported.";
-    CHECK_EQ(num_speculative_tokens(), 0)
-        << "Native FP8 KV requires ordinary autoregressive decoding.";
+    // Suffix proposes token IDs only. The dense target rewrites rejected
+    // slots on the next verification without a draft or recurrent cache.
+    CHECK(num_speculative_tokens() == 0 ||
+          (SpeculativeConfig::is_suffix_algorithm(speculative_algorithm()) &&
+           model_type == "qwen3" && dp_size() == 1 &&
+           host_blocks_factor() <= 1.0))
+        << "Native FP8 KV speculative decoding requires Qwen3 Suffix with "
+           "dp_size=1 and no host offload.";
     CHECK_EQ(cp_size(), 1) << "Native FP8 KV requires local attention pages.";
     CHECK_LE(host_blocks_factor(), 1.0)
         << "Native FP8 KV host offload is not qualified.";
