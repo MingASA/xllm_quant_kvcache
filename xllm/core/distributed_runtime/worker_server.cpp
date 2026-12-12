@@ -34,6 +34,7 @@ limitations under the License.
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <string>
 #include <utility>
 
 #include "common/metrics.h"
@@ -430,6 +431,7 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
                         options.enable_torch_compile() ? "1" : "0",
                         options.enable_dsa_multi_stream() ? "1" : "0",
                         options.enable_attn_dp_weight_sharding() ? "1" : "0",
+                        options.kv_cache_dtype().c_str(),
                         nullptr};
   static_assert(std::size(argv) == spawn_worker_protocol::kArgumentCount + 1);
   pid_t pid;
@@ -458,7 +460,7 @@ void WorkerServer::prepare_shm(
 
     std::string name_prefix =
         "xllm_" + net::extract_port(options.master_node_addr().value());
-    string name = SharedMemoryTransport::create_unique_name(
+    std::string name = SharedMemoryTransport::create_unique_name(
         name_prefix, dp_group, ForwardType::RAW_INPUT, parallel_args.rank());
     input_shm_manager = std::make_unique<SharedMemoryTransport>(
         name, options.input_shm_size(), is_creator, ForwardType::RAW_INPUT);

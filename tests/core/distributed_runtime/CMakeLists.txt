@@ -52,6 +52,11 @@ cc_test(
   DEPS
     GTest::gtest_main
 )
+if(USE_CUDA)
+  target_compile_definitions(spawn_worker_protocol_test PRIVATE
+    XLLM_SPAWN_WORKER="$<TARGET_FILE:spawn_worker>")
+  add_dependencies(spawn_worker_protocol_test spawn_worker)
+endif()
 
 cc_test(
   NAME

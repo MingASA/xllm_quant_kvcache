@@ -65,6 +65,7 @@ int main(int argc, char* argv[]) {
       argv[protocol::kIndexerCacheDtypeArgumentIndex]);
   auto& kv_cache_config = xllm::KVCacheConfig::get_instance();
   kv_cache_config.block_size(*block_size)
+      .kv_cache_dtype(argv[protocol::kKvCacheDtypeArgumentIndex])
       .indexer_cache_dtype(indexer_cache_dtype)
       .enable_prefix_cache(*enable_prefix_cache);
   kv_cache_config.validate();
@@ -236,6 +237,7 @@ int main(int argc, char* argv[]) {
                                            *chunked_prefill,
                                            *fair_token_budget);
   runner_options.block_size(kv_cache_config.block_size())
+      .kv_cache_dtype(kv_cache_config.kv_cache_dtype())
       .indexer_cache_dtype(kv_cache_config.indexer_cache_dtype())
       .backend(backend)
       .profile_backend(profile_backend)
@@ -328,6 +330,7 @@ int main(int argc, char* argv[]) {
       << ", dp_size = " << dp_size << ", tp_size = " << tp_size
       << ", sp_size = " << sp_size << ", cfg_size = " << cfg_size
       << ", text_encoder_tp_size = " << text_encoder_tp_size
+      << ", kv_cache_dtype = " << runner_options.kv_cache_dtype()
       << ", indexer_cache_dtype = " << indexer_cache_dtype
       << ", enable_mtp_draft_body_tp1 = " << enable_mtp_draft_body_tp1
       << ", enable_probabilistic_draft = " << enable_probabilistic_draft
