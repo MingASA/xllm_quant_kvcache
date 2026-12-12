@@ -313,6 +313,7 @@ class Phi3ForCausalLM(PyModelBase):
             self.lm_head.weight,
             weights,
             ParallelLoadContext(self.cfg.tp_rank, self.cfg.tp_size),
+            kv_cache_scales=self.kv_cache_scales,
             tie_word_embeddings=False,
         )
 
@@ -337,6 +338,14 @@ class Phi3ForCausalLM(PyModelBase):
                     f"{prefix}.mlp.down_proj.weight": (cfg.hidden_size, cfg.intermediate_size),
                 }
             )
+        optional_scales: set[str] = set()
+        if self.kv_cache_scales is not None:
+            optional_scales = {
+                f"model.{key}"
+                for i in range(cfg.num_hidden_layers)
+                for name in ("k", "v")
+                for key in self.kv_cache_scales.tensor_names(i, name)
+            }
         seen: set[str] = set()
         for state in state_dicts:
             keys = getattr(state, "keys", None)
@@ -345,6 +354,10 @@ class Phi3ForCausalLM(PyModelBase):
             for name in cast(Callable[[], Iterable[str]], keys)():
                 if name in seen:
                     raise ValueError(f"{name}: duplicate checkpoint weight")
+                if name in optional_scales:
+                    # The scoped loader validates these before copying any weights.
+                    seen.add(name)
+                    continue
                 if name not in shapes:
                     raise ValueError(f"{name}: unexpected checkpoint weight")
                 tensor = state.get_tensor(name)

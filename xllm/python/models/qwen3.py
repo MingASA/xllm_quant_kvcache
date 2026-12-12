@@ -420,5 +420,6 @@ class Qwen3ForCausalLM(PyModelBase):
             None if self.lm_head is None else self.lm_head.weight,
             all_weights,
             ctx,
+            kv_cache_scales=self.kv_cache_scales,
             tie_word_embeddings=self.cfg.tie_word_embeddings,
         )

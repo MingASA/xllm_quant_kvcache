@@ -23,8 +23,10 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
+from tests.python.phi3_test_utils import StateDict
 from xllm.python.attention.backend import LayerCache
-from xllm.python.model_loader.quantized_weight_loader import load_kv_cache_scales
+from xllm.python.model_loader import ScopedWeightLoader
+from xllm.python.model_loader.quantized_weight_loader import KVCacheScales, load_kv_cache_scales
 
 if TYPE_CHECKING:
     from xllm.python.attention.flashinfer_fp8_kv import FlashInferFp8KVBackend
@@ -109,7 +111,7 @@ def storage_backend(backend_type: type[FlashInferFp8KVBackend]) -> FlashInferFp8
     backend.head_dim = 256
     backend.num_kv_heads = 4
     backend._decode_workspace = torch.empty(0)
-    backend._fixed_scales = (0.125, 0.5)
+    backend.kv_cache_scales = KVCacheScales((0.125, 0.5))
     backend._max_context_tokens = 32768
     backend.dtype = torch.bfloat16
     return backend
@@ -271,9 +273,9 @@ def test_query_conversion_preserves_strided_values(graph: bool) -> None:
 
 @pytest.mark.skipif(not _SM90, reason="Native FP8 integration targets SM90")
 @pytest.mark.parametrize("phase", ["prefill", "chunked_mixed", "decode", "decode_graph"])
-@pytest.mark.parametrize(("dtype", "v_scale"), [(torch.bfloat16, 0.5), (torch.float16, 0.0625)])
+@pytest.mark.parametrize(("dtype", "v_scale", "layer_id"), [(torch.bfloat16, 0.5, 0), (torch.float16, 0.0625, 1)])
 def test_native_attention_matches_dense_reference(
-    phase: str, dtype: torch.dtype, v_scale: float, tmp_path: Path
+    phase: str, dtype: torch.dtype, v_scale: float, layer_id: int, tmp_path: Path
 ) -> None:
     pytest.importorskip("triton")
     pytest.importorskip("flashinfer")
@@ -284,9 +286,9 @@ def test_native_attention_matches_dense_reference(
     device = torch.device("cuda")
     page, dim, heads = 16, 128, 8
     k_scale = 0.125
-    (tmp_path / "config.json").write_text(
-        json.dumps({"quantization_config": {"kv_cache_scales": {"k": k_scale, "v": v_scale}}})
-    )
+    # Use checkpoint tensors on one path and config defaults on the other.
+    defaults = {} if layer_id else {"k": k_scale, "v": v_scale}
+    (tmp_path / "config.json").write_text(json.dumps({"quantization_config": {"kv_cache_scales": defaults}}))
     backend = FlashInferFp8KVBackend(
         heads,
         1,
@@ -321,7 +323,15 @@ def test_native_attention_matches_dense_reference(
         page_bytes[cache_slots] = (source / scale).to(torch.float8_e4m3fn).view(torch.uint8)
         page_bytes[cache_slots[new_indices]] = 0
         caches.append(owner)
-    backend.bind_kv_caches([LayerCache(key=caches[0], value=caches[1])])
+    if layer_id:
+        state = StateDict(
+            {
+                "layers.1.self_attn.k_scale": torch.tensor(k_scale),
+                "layers.1.self_attn.v_scale": torch.tensor(v_scale),
+            }
+        )
+        backend.kv_cache_scales.load(ScopedWeightLoader([state]), num_layers=2)
+    backend.bind_kv_caches([LayerCache(None, None)] * layer_id + [LayerCache(key=caches[0], value=caches[1])])
     indptr = torch.tensor([0, 2, 3], dtype=torch.int32)
     tails = torch.tensor([1, 3], dtype=torch.int32)
     qo_indptr = torch.tensor([0, 17 - prefix, q.size(0)], device=device, dtype=torch.int32)
@@ -338,7 +348,7 @@ def test_native_attention_matches_dense_reference(
     )
     graph_mode = phase == "decode_graph"
     k, v = keys[new_indices], values[new_indices]
-    layer = SimpleNamespace(layer_id=0)
+    layer = SimpleNamespace(layer_id=layer_id)
     if phase == "decode":
         # A failed plan must leave the original pages intact even if execute is called.
         backend.prepare(metadata)
@@ -367,6 +377,10 @@ def test_native_attention_matches_dense_reference(
             output = backend.execute(q, k, v, layer)
         q.neg_()
         graph.replay()
+
+    for source, cache, scale in zip((keys, values), caches, (k_scale, v_scale), strict=True):
+        expected_bytes = (source.float() / scale).to(torch.float8_e4m3fn).view(torch.uint8)
+        assert torch.equal(cache.view(torch.uint8).view(-1, 1, dim)[cache_slots], expected_bytes)
 
     contexts = [(0, end) for end in range(prefix + 1, 18)] + [(17, end) for end in range(18 + second_prefix, 21)]
     reference, rounded_reference = [], []

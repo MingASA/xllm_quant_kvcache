@@ -284,6 +284,11 @@ class ModelExecutor:
             parallel_config,
         )
 
+        # The worker constructs the executor before PyCausalLM loads the checkpoint.
+        kv_cache_scales = getattr(self.attention_backend, "kv_cache_scales", None)
+        if kv_cache_scales is not None:
+            model.kv_cache_scales = kv_cache_scales
+
         self.eager_runner = EagerRunner(execution_model, self.attention_backend, device)
         # Context-Parallel: shard prefill sequences across the CP group. Decode
         # stays on the non-CP path (CP is prefill-only, eager-only in v1).
