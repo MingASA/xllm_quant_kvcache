@@ -65,6 +65,23 @@ class FlashInferBackend(AttentionBackend):
         self._decode_use_tensor_cores = dtype in (torch.float16, torch.bfloat16) and num_heads // num_kv_heads >= 4
 
         self._decode_workspace = torch.empty(_WORKSPACE_SIZE, dtype=torch.uint8, device=device)
+        self._initialize_decode_and_ragged_wrappers(device)
+        self._paged_workspace = torch.empty(_WORKSPACE_SIZE, dtype=torch.uint8, device=device)
+        self._prefill_paged_wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            self._paged_workspace,
+            "NHD",
+            backend=self._paged_query_backend,
+        )
+
+        self._kv_caches: list[LayerCache] = []
+        self._metadata: AttentionMetadata | None = None
+        self._active_paged_wrapper = self._prefill_paged_wrapper
+        self._graph_paged_wrappers: dict[int, tuple[flashinfer.BatchPrefillWithPagedKVCacheWrapper, torch.Tensor]] = {}
+        self._graph_decode_wrappers: dict[
+            int, tuple[flashinfer.BatchDecodeWithPagedKVCacheWrapper, tuple[int, int, int]]
+        ] = {}
+
+    def _initialize_decode_and_ragged_wrappers(self, device: torch.device) -> None:
         self._decode_wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
             self._decode_workspace,
             "NHD",
@@ -74,19 +91,7 @@ class FlashInferBackend(AttentionBackend):
             torch.empty(_WORKSPACE_SIZE, dtype=torch.uint8, device=device),
             "NHD",
         )
-        self._prefill_paged_wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
-            torch.empty(_WORKSPACE_SIZE, dtype=torch.uint8, device=device),
-            "NHD",
-        )
-
-        self._kv_caches: list[LayerCache] = []
-        self._metadata: AttentionMetadata | None = None
         self._active_decode_wrapper = self._decode_wrapper
-        self._active_paged_wrapper = self._prefill_paged_wrapper
-        self._graph_paged_wrappers: dict[int, tuple[flashinfer.BatchPrefillWithPagedKVCacheWrapper, torch.Tensor]] = {}
-        self._graph_decode_wrappers: dict[
-            int, tuple[flashinfer.BatchDecodeWithPagedKVCacheWrapper, tuple[int, int, int]]
-        ] = {}
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         if not kv_caches:
@@ -144,7 +149,7 @@ class FlashInferBackend(AttentionBackend):
         cached = self._graph_paged_wrappers.get(key)
         if cached is None:
             wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
-                self._decode_workspace,
+                self._paged_workspace,
                 "NHD",
                 use_cuda_graph=True,
                 qo_indptr_buf=query_indptr,

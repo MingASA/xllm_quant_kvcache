@@ -19,7 +19,6 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-import flashinfer
 import torch
 from xllm_kernel.ops.kv_cache import CONVERT_XQA_PAGES_OPERATION, WRITE_FP8_KV_OPERATION, write_fp8_kv
 from xllm_kernel.ops.quantization import QUANTIZE_QUERY_FP8_OPERATION, quantize_query_fp8
@@ -73,18 +72,11 @@ class FlashInferFp8KVBackend(FlashInferBackend):
         self._active_xqa_plan: XQADecodePlan | None = None
         self._fixed_scales = fixed_scales
         super().__init__(num_heads, num_kv_heads, head_dim, scale, sliding_window, device, dtype, causal=causal)
-        # FlashInfer requires a zeroed workspace on first use. In
-        # particular, its first 8MiB hold atomic CTA completion counters.
-        # Initialize once, before capture, without per-step clearing.
+
+    def _initialize_decode_and_ragged_wrappers(self, device: torch.device) -> None:
+        # XQA consumes the workspace directly. Its first 8 MiB hold completion
+        # counters and must stay separate from paged FA3 graph scratch.
         self._decode_workspace.zero_()
-        # Reuse the official workspace allocation; only the quantized planner
-        # selection changes. FlashInfer's FP8 FA3 path consumes FP8 Q explicitly.
-        workspace = self._prefill_paged_wrapper._float_workspace_buffer
-        self._prefill_paged_wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
-            workspace,
-            "NHD",
-            backend=self._paged_query_backend,
-        )
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         geometry: tuple[int, int] | None = None
